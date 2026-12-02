@@ -211,6 +211,13 @@ def name_similarity(a: str | None, b: str | None) -> float:
     return max(WRatio(aa, bb), token_set_ratio(aa, bb)) / 100.0
 
 
+def explicit_volumes(value: str | None) -> set[Decimal]:
+    return {Decimal(m.replace(",", ".")) for m in re.findall(
+        r"(?<![\d.,])(\d+(?:[.,]\d+)?)\s*мл(?![а-яёa-z])",
+        clean_text(value), re.I,
+    )}
+
+
 def decimal_equal(a: Decimal | None, b: Decimal | None) -> bool:
     if a is None or b is None:
         return False
@@ -425,11 +432,20 @@ class ProductMatcher:
                            if len(value) in (13, 14)}
         candidate_barcodes = {value for value in gtin_candidates
                               if len(value) in (13, 14)}
+
+        if len(anchor_gtin) in (13, 14) and len(candidate_gtin) in (13, 14) and anchor_gtin != candidate_gtin:
+            return None
+        
         if anchor_barcodes & candidate_barcodes:
             score += 0.62
             strong = True
             exact_identifier_match = True
             evidence.append("exact_gtin" if anchor_gtin in candidate_barcodes else "product_code_as_gtin")
+
+        av = explicit_volumes(getattr(anchor, "name", None))
+        cv = explicit_volumes(getattr(candidate, "name", None))
+        if len(av) == len(cv) == 1 and av != cv:
+            return None
 
         anchor_series = normalize_series(getattr(anchor, "series", None))
         hint_series = normalize_series(getattr(hint, "series", None)) if hint else ""

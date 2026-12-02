@@ -14,7 +14,9 @@ from app.services.unified_parser.matching import (
     normalize_product_code, 
     normalize_name,
     name_similarity,
-    same_product_identity
+    same_product_identity,
+    normalize_gtin,
+    explicit_volumes
 )
 from app.services.unified_parser.models import MatchDecision, MergeReport, MergeResult, MergeWarning, UnifiedDocument, UnifiedProduct
 
@@ -111,22 +113,19 @@ class UnifierDocumentBuilder:
                                 method='multiple_registry_lots',
                                 evidence=['same_product_name', 'sum_of_lot_quantities_equals_upd'],
                             ))
-
-                            message = (
-                                "Одна строка УПД содержит несколько партий реестра: "
-                                + ", ".join(
-                                    f"{product.series} ({product.quantity})"
-                                    for _, product in same_name_rows
-                                )
-                                + ". Нельзя назначить одну серию всей строке УПД."
-                            )
                             report.warnings.append(MergeWarning(
                                 code="registry_multiple_lots_in_upd_row",
                                 upd_line_number=upd_product.line_number,
                                 field="series",
-                                message=message,
+                                message=(
+                                    "Одна строка УПД содержит несколько партий реестра: "
+                                    + ", ".join(
+                                        f"{product.series} ({product.quantity})"
+                                        for _, product in same_name_rows
+                                    )
+                                    + ". Нельзя назначить одну серию всей строке УПД."
+                                ),
                             ))
-                            logger.warning(message)
                             continue
                 status, best, _ = self.matcher.choose(
                     upd_product,
@@ -158,19 +157,16 @@ class UnifierDocumentBuilder:
                                 ["exact_product_code"] if protocol_doc.source_format == 'xml' else []
                             ),
                         ))
-
-                        message=(
-                            "Серия из протокола назначена по порядку строк "
-                            "одинакового товара; в УПД серия отсутствует и "
-                            "независимого подтверждения соответствия партий нет"
-                        )
                         report.warnings.append(MergeWarning(
                             code="series_assigned_by_order",
                             upd_line_number=upd_product.line_number,
                             field="series",
-                            message=message,
+                            message=(
+                                "Серия из протокола назначена по порядку строк "
+                                "одинакового товара; в УПД серия отсутствует и "
+                                "независимого подтверждения соответствия партий нет"
+                            ),
                         ))
-                        logger.warning(message)
                     else:
                         report.protocol_matches.append(
                             self._positional_duplicate_decision(
@@ -183,7 +179,12 @@ class UnifierDocumentBuilder:
                 # тогда как цена за единицу в универсальном передаточном документе (УПД) приводится без НДС. Уникальная комбинация «цена + наименование» 
                 # позволяет идентифицировать строку, даже если в УПД отсутствует информация о серии товара. Категорически не допускается определять 
                 # партию товара исключительно на основании порядка следования строк или только по цене.
-                if protocol_doc.source_format == "pdf":
+                anchor_gtin = normalize_gtin(upd_product.gtin)
+                has_gtin_match = len(anchor_gtin) in (13, 14) and any(
+                    normalize_gtin(p.gtin) == anchor_gtin for p in protocol_doc.products
+                )
+
+                if protocol_doc.source_format == "pdf" and not has_gtin_match:
                     price_idx = self._unique_protocol_wholesale_vat_match(
                         upd_product, protocol_doc.products, used_protocol
                     )
@@ -273,6 +274,9 @@ class UnifierDocumentBuilder:
             m = re.search(r"(\d+)\s*шт\.?", text, re.I)
             return int(m.group(1)) if m else None
 
+        av, cv = explicit_volumes(upd_name), explicit_volumes(candidate_name)
+        if len(av) == len(cv) == 1 and av != cv:
+            return False
         a_strength, b_strength = strength(upd_name), strength(candidate_name)
         if a_strength is not None and b_strength is not None and a_strength != b_strength:
             return False
@@ -302,6 +306,9 @@ class UnifierDocumentBuilder:
         source_series = normalize_series(getattr(upd_product, "series", None))
         for idx, candidate in enumerate(candidates):
             if idx in used_indices or candidate.wholesale_price is None:
+                continue
+            ag, cg = normalize_gtin(upd_product.gtin), normalize_gtin(candidate.gtin)
+            if len(ag) in (13, 14) and len(cg) in (13, 14) and ag != cg:
                 continue
             if not same_product_identity(upd_product.name, candidate.name):
                 continue
@@ -542,19 +549,17 @@ class UnifierDocumentBuilder:
             if norm(value) != chosen_norm
         ]
         if conflicts:
-            message=(
-                f"Конфликт поля {field}: выбрано {chosen_source}={chosen!r}; "
-                + ", ".join(f"{s}={v!r}" for s, v in conflicts)
-            )
             report.warnings.append(
                 MergeWarning(
                     code='source_conflict',
                     upd_line_number=line,
                     field=field,
-                    message=message
+                    message=(
+                        f"Конфликт поля {field}: выбрано {chosen_source}={chosen!r}; "
+                        + ", ".join(f"{s}={v!r}" for s, v in conflicts)
+                    )
                 )
             )
-            logger.warning(message)
         return chosen
 
     @staticmethod
@@ -581,31 +586,31 @@ class UnifierDocumentBuilder:
 
     @staticmethod
     def _document_level_warnings(upd, registry, protocol, report):
+        def number_key(value):
+            value = (value or "").strip()
+            return value.lstrip("0") or "0" if value.isascii() and value.isdigit() else value
+
         upd_no = (upd.document_number or '').strip()
         if registry is not None:
             reg_no = (registry.invoice_number or '').strip()
-            if upd_no and reg_no and upd_no != reg_no:
-                message=f"УПД №{upd_no} и реестр №{reg_no} имеют разные номера"
+            if upd_no and reg_no and number_key(upd_no) != number_key(reg_no):
                 report.warnings.append(
                     MergeWarning(
                         code='document_number_mismatch',
-                        message=message
+                        message=f"УПД №{upd_no} и реестр №{reg_no} имеют разные номера"
                     )
                 )
-                logger.warning(message)
 
         if protocol is not None:
             basis_no = (protocol.basis_number or '').strip()
             # Номер протокола сам по себе не должен совпадать с номером UPD.
-            if upd_no and basis_no and upd_no != basis_no:
-                message=f"УПД №{upd_no} и основание протокола №{basis_no} различаются"
+            if upd_no and basis_no and number_key(upd_no) != number_key(basis_no):
                 report.warnings.append(
                     MergeWarning(
                         code='basis_number_mismatch',
-                        message=message,
+                        message=f"УПД №{upd_no} и основание протокола №{basis_no} различаются",
                     )
                 )
-                logger.warning(message)
 
     def _try_optional_document(self, kind, source, report):
         if source is None:
@@ -623,15 +628,13 @@ class UnifierDocumentBuilder:
                 raise ValueError("Не обнаружены товарные строки")
             return doc
         except Exception as exc:
-            message=(
-                f"Документ {kind} '{source_label}' исключён из обработки: "
-                f"{type(exc).__name__}: {exc}"
-            )
             report.warnings.append(MergeWarning(
                 code=f"{kind}_document_skipped",
-                message=message,
+                message=(
+                    f"Документ {kind} '{source_label}' исключён из обработки: "
+                    f"{type(exc).__name__}: {exc}"
+                ),
             ))
-            logger.warning(message)
             return None
 
     def _ensure_upd(self, value):

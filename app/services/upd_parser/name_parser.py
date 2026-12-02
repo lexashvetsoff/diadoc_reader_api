@@ -2,6 +2,8 @@ import re
 from dataclasses import dataclass
 from datetime import date, datetime
 
+from app.services.batch_expiry import split_batch_expiry_country
+
 
 @dataclass(slots=True, frozen=True)
 class ParsedProductName:
@@ -319,6 +321,17 @@ class ProductNameParser:
 
     def parse(self, raw_name: str | None) -> ParsedProductName:
         raw = (raw_name or "").strip()
+
+        country_suffix = re.search(r"\s*\(([^()]*)\)\s*$", raw)
+        if country_suffix:
+            series, expiry = split_batch_expiry_country(country_suffix.group(1))
+            if series and expiry:
+                return ParsedProductName(
+                    raw_name=raw,
+                    name=raw[:country_suffix.start()].rstrip(" ,;"),
+                    series=series,
+                    expiration_date=datetime.strptime(expiry, "%d.%m.%Y").date(),
+                ) 
 
         match = self._PAREN_BATCH_CERTIFICATE_PATTERN.search(raw)
         if match:

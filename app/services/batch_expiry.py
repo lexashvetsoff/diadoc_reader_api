@@ -23,3 +23,21 @@ def split_batch_expiry(value: str | None) -> tuple[str | None, str | None]:
         # Never discard an unrecognized value or invent a valid expiration.
         return cleaned, None
     return match.group('series'), parsed.strftime('%d.%m.%Y')
+
+
+BATCH_EXPIRY_COUNTRY_PATTERN = re.compile(
+    r"(?P<series>[A-Za-zА-Яа-яЁё0-9/-]{3,32})\s+"
+    r"(?P<expiry>\d{2}\.\d{2}\.\d{4})\s+РОССИЯ",
+    re.IGNORECASE,
+) 
+
+
+def split_batch_expiry_country(value: str | None) -> tuple[str | None, str | None]:
+    match = BATCH_EXPIRY_COUNTRY_PATTERN.fullmatch((value or "").strip())
+    if not match or not any(ch.isdigit() for ch in match.group("series")):
+        return None, None
+    try:
+        expiry = datetime.strptime(match.group("expiry"), "%d.%m.%Y")
+    except ValueError:
+        return None, None
+    return match.group("series"), expiry.strftime("%d.%m.%Y")

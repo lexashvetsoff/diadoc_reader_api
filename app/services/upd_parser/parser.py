@@ -46,7 +46,7 @@ class UPDParser:
     def _product(self, node: ET.Element) -> UPDProduct:
         raw_line = node.get('НомСтр')
         if not raw_line:
-            raise UPDStructureError('У строки товара отсутствует НомСтр')
+            raise UPDStructureError('У строки товара отсутствует НомСтр') 
         try:
             line = int(raw_line)
         except ValueError as e:
@@ -54,6 +54,11 @@ class UPDParser:
 
         parsed_name = self.name_parser.parse(node.get('НаимТов'))
         info_fields = self._info_fields(node)
+        structured_series = info_fields.get('НОМЕРСЕРИИ') or info_fields.get('СЕРИЯ')
+        clean_name = parsed_name.name
+        if structured_series:
+            import re
+            clean_name = re.sub(r'\s*[-–—]\s*' + re.escape(structured_series) + r'\s*$', '', clean_name).rstrip()
         extra = node.find('./ДопСведТов')
         characteristic = extra.get('ХарактерТов') if extra is not None else None
         characteristic_series, characteristic_expiry = split_batch_expiry(characteristic)
@@ -68,7 +73,7 @@ class UPDParser:
             line_number=line,
             raw_line_number=raw_line,
             raw_name=parsed_name.raw_name,
-            name=parsed_name.name,
+            name=clean_name,
             product_code=extra.get('КодТов') if extra is not None else None,
             unit=node.get('НаимЕдИзм'),
             okei=node.get('ОКЕИ_Тов'),
@@ -79,21 +84,12 @@ class UPDParser:
             vat_rate=node.get('НалСт'),
             vat_amount=self._decimal(vat_text),
             amount_with_vat=self._decimal(node.get('СтТовУчНал')),
-            series=info_fields.get('НОМЕРСЕРИИ') or characteristic_series or parsed_name.series,
+            series=structured_series or characteristic_series or parsed_name.series,
             expiration_date=self._expiration(
                 info_fields.get('СРОКГОДНОСТИ'),
                 expiry_from_characteristic or parsed_name.expiration_date,
             ),
         )
-
-    @staticmethod
-    def _load(source: str | Path | bytes) -> ET.Element:
-        try:
-            if isinstance(source, bytes):
-                return ET.fromstring(source)
-            return ET.parse(Path(source)).getroot()
-        except (ET.ParseError, OSError, UnicodeError) as e:
-            raise UPDXMLParseError(f'Не удалось прочитать XML: {e}') from e
 
     @staticmethod
     def _info_fields(node: ET.Element) -> dict[str, str]:

@@ -7,6 +7,7 @@ from pathlib import Path
 from datetime import date
 from collections import Counter
 
+from app.services.batch_expiry import split_batch_expiry_country
 from app.services.protocol_parser.models import ProtocolDocument, ProtocolProduct
 from app.services.protocol_parser.exceptions import ProtocolParserError, UnsupportedProtocolFormatError
 from app.services.protocol_parser.utils import clean_text, decimal_or_none, date_or_none, normalize_header
@@ -88,6 +89,15 @@ class PDFProtocolParser:
                     continue
                 carried_schema = schema
 
+                name_span = None
+                for header_index, header in enumerate(rows[:12]):
+                    header_name = self._cell(header, schema.get("name")) or ""
+                    if "торгов" in header_name.lower() and (
+                        "назван" in header_name.lower() or "наимен" in header_name.lower()
+                    ):
+                        name_span = table.rows[header_index].cells[schema["name"]]
+                        break
+
                 centers = page_centers or carried_centers
                 boundaries = (
                     self._column_boundaries(centers, page.rect.width)
@@ -124,6 +134,14 @@ class PDFProtocolParser:
                         continue
 
                     y0, y1 = self._row_y_bounds(table_row)
+                    if name_span is not None and y0 is not None:
+                        left, _, right, _ = name_span
+                        fragments = [cell for cell in table_row.cells if cell is not None
+                                     and cell[0] >= left - 0.5 and cell[2] <= right + 0.5]
+                        if len(fragments) > 1:
+                            recovered = page.get_text("text", clip=fitz.Rect(left, y0, right, y1))
+                            if recovered.strip():
+                                name = recovered
                     logical_values = {}
                     if y0 is not None and centers and boundaries:
                         logical_values = self._logical_values(
@@ -153,8 +171,10 @@ class PDFProtocolParser:
                                 self._cell(row, start + 2)
                             )
 
+                    barcode_match = re.search(r"(?<!\d)(\d{13,14})\s*$", self._clean_pdf_text(name) or "")
+                    gtin = barcode_match.group(1) if barcode_match else None
                     normalized_name = self._strip_gtin_from_name(name)
-                    normalized_series = self._normalize_series(series)
+                    normalized_series, expiration = self._series_and_expiry(series)
                     if not normalized_series:
                         normalized_name, normalized_series = self._series_from_name(normalized_name)
 
@@ -162,7 +182,9 @@ class PDFProtocolParser:
                         line_number=line_number,
                         name=normalized_name,
                         product_code=None,
+                        gtin=gtin,
                         series=normalized_series,
+                        expiration_date=expiration,
                         manufacturer=self._clean_pdf_text(manufacturer),
                         manufacturer_actual_price_without_vat=decimal_or_none(actual_text),
                         manufacturer_regulated_price=decimal_or_none(regulated_text),
@@ -179,7 +201,7 @@ class PDFProtocolParser:
         seen = set()
         for p, explicit in products:
             key = (
-                p.name, p.series, p.manufacturer,
+                p.name, p.gtin, p.series, p.manufacturer, p.expiration_date,
                 p.manufacturer_actual_price_without_vat,
                 p.manufacturer_regulated_price,
                 p.wholesale_price,
@@ -435,11 +457,13 @@ class PDFProtocolParser:
             name = clean_text(row[1])
             if not name or not re.search(r"[A-Za-zА-Яа-я]", name):
                 continue
+            series, expiration = self._series_and_expiry(row[3])
             result.append(ProtocolProduct(
                 line_number=int(num),
                 name=self._clean_pdf_text(name),
                 product_code=None,
-                series=self._normalize_series(clean_text(row[3])),
+                series=series,
+                expiration_date=expiration,
                 manufacturer=self._clean_pdf_text(row[2]),
                 manufacturer_actual_price_without_vat=decimal_or_none(row[8]),
                 manufacturer_regulated_price=None,
@@ -494,6 +518,13 @@ class PDFProtocolParser:
         cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,;-")
         cleaned = re.sub(r"\s+-\s*(?=\()", " ", cleaned).strip()
         return cleaned or None, series
+
+    @classmethod
+    def _series_and_expiry(cls, value):
+        series, expiry = split_batch_expiry_country(cls._clean_pdf_text(value))
+        if series and expiry:
+            return series, expiry
+        return cls._normalize_series(value), None
 
     @classmethod
     def _normalize_series(cls, value):
